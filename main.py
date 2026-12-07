@@ -2,10 +2,15 @@ import asyncio
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 import random
+import os
+import json
+import html
+import time
+import secrets
 
 import httpx
 from openai import AsyncOpenAI, OpenAIError
-from fastapi import FastAPI, Request, Response, Header, HTTPException
+from fastapi import FastAPI, Request, Response, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse
 
 app = FastAPI()
@@ -43,6 +48,120 @@ def get_client(base_url: str, key: str) -> AsyncOpenAI:
 @app.on_event("shutdown")
 async def close_http_client():
     await http_client.aclose()
+
+
+# ------------------------------------------------------------------ remote stop
+# Failsafe you can use from another device (phone): stop every reply that is
+# being generated right now, and optionally block new ones until you resume.
+# Closing the upstream stream makes llama-server stop generating.
+#   CONTROL_TOKEN : secret for the control page and buttons (env var on Render)
+#   NTFY_TOPIC    : optional ntfy.sh topic; a notification with Stop/Restart
+#                   buttons is sent when a reply starts
+CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN", "")
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+NTFY_COOLDOWN = 30  # seconds between notifications
+
+control_state = {"paused": False, "last_ntfy": 0.0, "stopped": 0}
+active_streams: set = set()  # one asyncio.Event per reply in progress
+
+
+class StoppedByControl(Exception):
+    pass
+
+
+def check_token(token: str):
+    if not CONTROL_TOKEN:
+        raise HTTPException(status_code=503, detail="CONTROL_TOKEN is not set on the server")
+    if not secrets.compare_digest(token or "", CONTROL_TOKEN):
+        raise HTTPException(status_code=403, detail="Wrong token")
+
+
+def stop_all_streams() -> int:
+    n = 0
+    for ev in list(active_streams):
+        if not ev.is_set():
+            ev.set()
+            n += 1
+    control_state["stopped"] += n
+    return n
+
+
+def control_page(token: str, note: str = "") -> HTMLResponse:
+    t = html.escape(token, quote=True)
+    paused = control_state["paused"]
+    status = "PAUSED (new replies are blocked)" if paused else "running"
+    color = "#c0392b" if paused else "#27ae60"
+    body = f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JProxy control</title><style>
+body{{font-family:system-ui,sans-serif;max-width:420px;margin:2rem auto;padding:0 1rem}}
+button{{width:100%;font-size:1.3rem;padding:1rem;margin:.4rem 0;border:0;border-radius:12px;color:#fff}}
+.stop{{background:#c0392b}}.restart{{background:#2c3e50}}.resume{{background:#27ae60}}
+</style></head><body>
+<h2>JProxy control</h2>
+<p>Status: <b style="color:{color}">{status}</b><br>Replies generating now: <b>{len(active_streams)}</b></p>
+<p>{html.escape(note)}</p>
+<form method="post" action="/control/stop?token={t}"><button class="stop">Stop (and block new replies)</button></form>
+<form method="post" action="/control/restart?token={t}"><button class="restart">Restart (stop current reply, keep running)</button></form>
+<form method="post" action="/control/resume?token={t}"><button class="resume">Resume</button></form>
+</body></html>"""
+    return HTMLResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/control")
+async def control_get(token: str = Query("")):
+    check_token(token)
+    return control_page(token)
+
+
+@app.post("/control/stop")
+async def control_stop(token: str = Query("")):
+    check_token(token)
+    control_state["paused"] = True
+    n = stop_all_streams()
+    print(f"CONTROL: stop ({n} replies stopped, paused)")
+    return control_page(token, f"Stopped {n} reply(s). New replies are blocked until you press Resume.")
+
+
+@app.post("/control/restart")
+async def control_restart(token: str = Query("")):
+    check_token(token)
+    control_state["paused"] = False
+    n = stop_all_streams()
+    print(f"CONTROL: restart ({n} replies stopped, running)")
+    return control_page(token, f"Stopped {n} reply(s). New replies work again.")
+
+
+@app.post("/control/resume")
+async def control_resume(token: str = Query("")):
+    check_token(token)
+    control_state["paused"] = False
+    print("CONTROL: resume")
+    return control_page(token, "Running again.")
+
+
+async def notify_reply_started():
+    if not (NTFY_TOPIC and CONTROL_TOKEN and PUBLIC_URL):
+        return
+    now = time.monotonic()
+    if now - control_state["last_ntfy"] < NTFY_COOLDOWN:
+        return
+    control_state["last_ntfy"] = now
+    base = f"{PUBLIC_URL}/control"
+    actions = (
+        f"http, Stop, {base}/stop?token={CONTROL_TOKEN}, method=POST, clear=true; "
+        f"http, Restart, {base}/restart?token={CONTROL_TOKEN}, method=POST, clear=true; "
+        f"view, Open control, {base}?token={CONTROL_TOKEN}"
+    )
+    try:
+        await http_client.post(
+            f"https://ntfy.sh/{NTFY_TOPIC}",
+            content="A reply is being generated. Tap Stop to cut it off.".encode(),
+            headers={"Title": "AI is generating", "Tags": "robot", "Priority": "low", "Actions": actions},
+            timeout=10.0,
+        )
+    except Exception as e:
+        print("NTFY failed:", e)
 
 @app.get("/")
 async def root():
@@ -258,8 +377,25 @@ async def callApi(
         async def chain():
             if first_chunk is not None:
                 yield first_chunk
-            async for c in completion:
-                yield c
+            it = completion.__aiter__()
+            while True:
+                if stop_event.is_set():
+                    raise StoppedByControl()
+                nxt = asyncio.ensure_future(it.__anext__())
+                stop_wait = asyncio.ensure_future(stop_event.wait())
+                done, _ = await asyncio.wait(
+                    {nxt, stop_wait}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if nxt in done:
+                    stop_wait.cancel()
+                    try:
+                        c = nxt.result()
+                    except StopAsyncIteration:
+                        return
+                    yield c
+                else:
+                    nxt.cancel()
+                    raise StoppedByControl()
 
         try:
             async for chunk in chain():
@@ -299,6 +435,12 @@ async def callApi(
                     + chunk.model_dump_json()
                     + "\n\n"
                 )
+
+        except StoppedByControl:
+            yield (
+                'data: {"choices":[{"delta":{"content":'
+                '"\\n\\n⏹️ Stopped from your other device."}}]}\n\n'
+            )
 
         except OpenAIError as e:
             err_msg = (
@@ -343,6 +485,7 @@ async def callApi(
             return
 
         finally:
+            active_streams.discard(stop_event)
             # Release the upstream connection, also when the client
             # disconnects mid-stream.
             try:
@@ -388,20 +531,39 @@ async def callApi(
         "X-Accel-Buffering": "no"
     }
 
-    try:
-        first_chunk, completion = await openai_stream_caller(
-            data,
-            url,
-            key
+    if control_state["paused"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Paused from the control page. Press Resume there to continue.",
+            headers=headers,
         )
+
+    stop_event = asyncio.Event()
+    active_streams.add(stop_event)
+    try:
+        # Waiting for the first token can take long (prompt processing),
+        # so this wait can be stopped from the control page too.
+        call = asyncio.ensure_future(openai_stream_caller(data, url, key))
+        stop_wait = asyncio.ensure_future(stop_event.wait())
+        await asyncio.wait({call, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        if not call.done():
+            call.cancel()
+            raise HTTPException(status_code=499, detail="Stopped from your other device.")
+        stop_wait.cancel()
+        first_chunk, completion = call.result()
     except HTTPException as e:
+        active_streams.discard(stop_event)
         if e.headers is None:
             e.headers = {}
 
         e.headers.update(headers)
 
         raise e
+    except BaseException:
+        active_streams.discard(stop_event)
+        raise
     else:
+        asyncio.create_task(notify_reply_started())
         return StreamingResponse(
             completion_generator(
                 first_chunk,
