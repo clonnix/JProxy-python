@@ -280,6 +280,8 @@ async def callApi(
         think_newlines = 0       # lines of thinking seen so far
         think_cut = False        # limit reached: drop any further thinking
         control_task = None
+        think_seen_chars = 0     # for the log line at the end
+        think_seen_lines = 0
 
         async def chain():
             if first_chunk is not None:
@@ -291,6 +293,11 @@ async def callApi(
             async for chunk in chain():
                 if not chunk.choices:
                     continue
+
+                _rc = getattr(chunk.choices[0].delta, "reasoning_content", None)
+                if _rc:
+                    think_seen_chars += len(_rc)
+                    think_seen_lines += _rc.count("\n")
 
                 if think_lines > 0:
                     delta = chunk.choices[0].delta
@@ -397,6 +404,10 @@ async def callApi(
             return
 
         finally:
+            print(
+                f"THINKING: {think_seen_lines} lines / {think_seen_chars} chars "
+                f"(limit {think_lines or 'off'}, shown {reasoning_visibility == 'true'})"
+            )
             # Release the upstream connection, also when the client
             # disconnects mid-stream.
             try:
