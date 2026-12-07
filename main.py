@@ -92,10 +92,13 @@ async def callApi(
 
     def extra_body():
         body = {}
+        # "thinking" is the name some templates use; Gemma 4 and Qwen
+        # templates read "enable_thinking" (Gemma 4 defaults it to false,
+        # which turns thinking off when only "thinking" is sent).
         if reasoning == "true":
-            body["chat_template_kwargs"] = {"thinking": True}
+            body["chat_template_kwargs"] = {"thinking": True, "enable_thinking": True}
         elif reasoning == "false":
-            body["chat_template_kwargs"] = {"thinking": False}
+            body["chat_template_kwargs"] = {"thinking": False, "enable_thinking": False}
         if think_lines > 0:
             # llama.cpp only: lets us end the thinking early through
             # POST {url}/chat/completions/control (see end_reasoning).
