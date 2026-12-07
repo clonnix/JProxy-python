@@ -55,14 +55,13 @@ async def close_http_client():
 # being generated right now, and optionally block new ones until you resume.
 # Closing the upstream stream makes llama-server stop generating.
 #   CONTROL_TOKEN : secret for the control page and buttons (env var on Render)
-#   NTFY_TOPIC    : optional ntfy.sh topic; a notification with Stop/Restart
-#                   buttons is sent when a reply starts
+#   NTFY_TOPIC    : optional ntfy.sh topic; you get a notification after
+#                   Stop / Restart / Resume (never while generating)
 CONTROL_TOKEN = os.environ.get("CONTROL_TOKEN", "")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-NTFY_COOLDOWN = 30  # seconds between notifications
 
-control_state = {"paused": False, "last_ntfy": 0.0, "stopped": 0}
+control_state = {"paused": False, "stopped": 0}
 active_streams: set = set()  # one asyncio.Event per reply in progress
 
 
@@ -120,6 +119,7 @@ async def control_stop(token: str = Query("")):
     control_state["paused"] = True
     n = stop_all_streams()
     print(f"CONTROL: stop ({n} replies stopped, paused)")
+    await notify("AI stopped", f"Stopped {n} reply(s). New replies are blocked until you resume.", control_actions("resume", "open"))
     return control_page(token, f"Stopped {n} reply(s). New replies are blocked until you press Resume.")
 
 
@@ -129,6 +129,7 @@ async def control_restart(token: str = Query("")):
     control_state["paused"] = False
     n = stop_all_streams()
     print(f"CONTROL: restart ({n} replies stopped, running)")
+    await notify("AI restarted", f"Stopped {n} reply(s). New replies work again.", control_actions("open"))
     return control_page(token, f"Stopped {n} reply(s). New replies work again.")
 
 
@@ -137,31 +138,41 @@ async def control_resume(token: str = Query("")):
     check_token(token)
     control_state["paused"] = False
     print("CONTROL: resume")
+    await notify("AI resumed", "New replies work again.", control_actions("open"))
     return control_page(token, "Running again.")
 
 
-async def notify_reply_started():
-    if not (NTFY_TOPIC and CONTROL_TOKEN and PUBLIC_URL):
+async def notify(title: str, message: str, actions: str = ""):
+    # Confirmation on your phone after Stop / Restart / Resume.
+    if not NTFY_TOPIC:
         return
-    now = time.monotonic()
-    if now - control_state["last_ntfy"] < NTFY_COOLDOWN:
-        return
-    control_state["last_ntfy"] = now
-    base = f"{PUBLIC_URL}/control"
-    actions = (
-        f"http, Stop, {base}/stop?token={CONTROL_TOKEN}, method=POST, clear=true; "
-        f"http, Restart, {base}/restart?token={CONTROL_TOKEN}, method=POST, clear=true; "
-        f"view, Open control, {base}?token={CONTROL_TOKEN}"
-    )
+    headers = {"Title": title, "Tags": "robot"}
+    if actions:
+        headers["Actions"] = actions
     try:
         await http_client.post(
             f"https://ntfy.sh/{NTFY_TOPIC}",
-            content="A reply is being generated. Tap Stop to cut it off.".encode(),
-            headers={"Title": "AI is generating", "Tags": "robot", "Priority": "low", "Actions": actions},
+            content=message.encode(),
+            headers=headers,
             timeout=10.0,
         )
     except Exception as e:
         print("NTFY failed:", e)
+
+
+def control_actions(*names: str) -> str:
+    if not (PUBLIC_URL and CONTROL_TOKEN):
+        return ""
+    base = f"{PUBLIC_URL}/control"
+    parts = []
+    for name in names:
+        if name == "open":
+            parts.append(f"view, Open control, {base}?token={CONTROL_TOKEN}")
+        else:
+            parts.append(
+                f"http, {name.capitalize()}, {base}/{name}?token={CONTROL_TOKEN}, method=POST, clear=true"
+            )
+    return "; ".join(parts)
 
 @app.get("/")
 async def root():
@@ -563,7 +574,6 @@ async def callApi(
         active_streams.discard(stop_event)
         raise
     else:
-        asyncio.create_task(notify_reply_started())
         return StreamingResponse(
             completion_generator(
                 first_chunk,
