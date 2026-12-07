@@ -78,6 +78,7 @@ async def callApi(
     url: str,
     reasoning: str = "true",
     reasoning_visibility: str = "",
+    think_lines: int = 0,
     Authorization: str = Header(None)
 ):
     def normalize_base_url(raw_url: str) -> str:
@@ -90,11 +91,30 @@ async def callApi(
     url = normalize_base_url(url)
 
     def extra_body():
+        body = {}
         if reasoning == "true":
-            return {"chat_template_kwargs": {"thinking": True}}
-        if reasoning == "false":
-            return {"chat_template_kwargs": {"thinking": False}}
-        return {}
+            body["chat_template_kwargs"] = {"thinking": True}
+        elif reasoning == "false":
+            body["chat_template_kwargs"] = {"thinking": False}
+        if think_lines > 0:
+            # llama.cpp only: lets us end the thinking early through
+            # POST {url}/chat/completions/control (see end_reasoning).
+            body["reasoning_control"] = True
+        return body
+
+    async def end_reasoning(completion_id: str):
+        # Tell llama-server to close the thinking block now, so the model
+        # moves on to the actual reply.
+        try:
+            resp = await http_client.post(
+                url + "/chat/completions/control",
+                json={"id": completion_id, "action": "reasoning_end"},
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=15.0,
+            )
+            print("THINK LIMIT: reasoning_end ->", resp.status_code, resp.text[:200])
+        except Exception as e:
+            print("THINK LIMIT: reasoning_end failed:", e)
 
     TRANSIENT_STATUS = {429, 500, 502, 503, 504, 529}
     TRANSIENT_MARKERS = (
@@ -254,6 +274,9 @@ async def callApi(
 
     async def completion_generator(first_chunk, completion):
         is_in_reasnoning = False
+        think_newlines = 0       # lines of thinking seen so far
+        think_cut = False        # limit reached: drop any further thinking
+        control_task = None
 
         async def chain():
             if first_chunk is not None:
@@ -265,6 +288,34 @@ async def callApi(
             async for chunk in chain():
                 if not chunk.choices:
                     continue
+
+                if think_lines > 0:
+                    delta = chunk.choices[0].delta
+                    rc = getattr(delta, "reasoning_content", None)
+                    if rc:
+                        if think_cut:
+                            # Thinking the server produced after the limit,
+                            # before reasoning_end took effect: drop it.
+                            delta.reasoning_content = None
+                            if not delta.content:
+                                continue
+                        else:
+                            remaining = think_lines - think_newlines
+                            count = rc.count("\n")
+                            if count >= remaining:
+                                # Keep text up to and including the last allowed line break.
+                                pos = -1
+                                for _ in range(remaining):
+                                    pos = rc.index("\n", pos + 1)
+                                delta.reasoning_content = rc[: pos + 1]
+                                think_newlines = think_lines
+                                think_cut = True
+                                if chunk.id:
+                                    control_task = asyncio.create_task(
+                                        end_reasoning(chunk.id)
+                                    )
+                            else:
+                                think_newlines += count
 
                 if reasoning_visibility == "true":
                     if getattr(
