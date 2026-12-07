@@ -312,6 +312,11 @@ async def callApi(
                 completion = await client.chat.completions.create(
                     **request_data,
                     extra_body=existing_extra_body,
+                    # One connection per reply: when the stream is closed
+                    # (Stop/Restart, or the client leaves), the socket really
+                    # closes, so llama-server sees it and cancels the
+                    # generation instead of decoding on in the background.
+                    extra_headers={"Connection": "close"},
                 )
 
                 first_chunk = await completion.__anext__()
