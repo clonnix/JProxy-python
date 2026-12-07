@@ -79,6 +79,7 @@ async def callApi(
     reasoning: str = "true",
     reasoning_visibility: str = "",
     think_lines: int = 0,
+    debug: str = "",
     Authorization: str = Header(None)
 ):
     def normalize_base_url(raw_url: str) -> str:
@@ -282,6 +283,7 @@ async def callApi(
         control_task = None
         think_seen_chars = 0     # for the log line at the end
         think_seen_lines = 0
+        debug_chunks = 0
 
         async def chain():
             if first_chunk is not None:
@@ -293,6 +295,12 @@ async def callApi(
             async for chunk in chain():
                 if not chunk.choices:
                     continue
+
+                if debug == "1" and debug_chunks < 60:
+                    # Raw view of what the backend streams (only with &debug=1)
+                    d = chunk.choices[0].delta
+                    print("DEBUG chunk:", repr(getattr(d, "reasoning_content", None)), "|", repr(d.content))
+                    debug_chunks += 1
 
                 _rc = getattr(chunk.choices[0].delta, "reasoning_content", None)
                 if _rc:
