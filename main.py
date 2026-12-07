@@ -1,4 +1,5 @@
 import asyncio
+import json
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 import random
@@ -79,7 +80,6 @@ async def callApi(
     reasoning: str = "true",
     reasoning_visibility: str = "",
     think_lines: int = 0,
-    debug: str = "",
     Authorization: str = Header(None)
 ):
     def normalize_base_url(raw_url: str) -> str:
@@ -92,33 +92,11 @@ async def callApi(
     url = normalize_base_url(url)
 
     def extra_body():
-        body = {}
-        # "thinking" is the name some templates use; Gemma 4 and Qwen
-        # templates read "enable_thinking" (Gemma 4 defaults it to false,
-        # which turns thinking off when only "thinking" is sent).
         if reasoning == "true":
-            body["chat_template_kwargs"] = {"thinking": True, "enable_thinking": True}
-        elif reasoning == "false":
-            body["chat_template_kwargs"] = {"thinking": False, "enable_thinking": False}
-        if think_lines > 0:
-            # llama.cpp only: lets us end the thinking early through
-            # POST {url}/chat/completions/control (see end_reasoning).
-            body["reasoning_control"] = True
-        return body
-
-    async def end_reasoning(completion_id: str):
-        # Tell llama-server to close the thinking block now, so the model
-        # moves on to the actual reply.
-        try:
-            resp = await http_client.post(
-                url + "/chat/completions/control",
-                json={"id": completion_id, "action": "reasoning_end"},
-                headers={"Authorization": f"Bearer {key}"},
-                timeout=15.0,
-            )
-            print("THINK LIMIT: reasoning_end ->", resp.status_code, resp.text[:200])
-        except Exception as e:
-            print("THINK LIMIT: reasoning_end failed:", e)
+            return {"chat_template_kwargs": {"thinking": True}}
+        if reasoning == "false":
+            return {"chat_template_kwargs": {"thinking": False}}
+        return {}
 
     TRANSIENT_STATUS = {429, 500, 502, 503, 504, 529}
     TRANSIENT_MARKERS = (
@@ -278,12 +256,6 @@ async def callApi(
 
     async def completion_generator(first_chunk, completion):
         is_in_reasnoning = False
-        think_newlines = 0       # lines of thinking seen so far
-        think_cut = False        # limit reached: drop any further thinking
-        control_task = None
-        think_seen_chars = 0     # for the log line at the end
-        think_seen_lines = 0
-        debug_chunks = 0
 
         async def chain():
             if first_chunk is not None:
@@ -295,45 +267,6 @@ async def callApi(
             async for chunk in chain():
                 if not chunk.choices:
                     continue
-
-                if debug == "1" and debug_chunks < 60:
-                    # Raw view of what the backend streams (only with &debug=1)
-                    d = chunk.choices[0].delta
-                    print("DEBUG chunk:", repr(getattr(d, "reasoning_content", None)), "|", repr(d.content))
-                    debug_chunks += 1
-
-                _rc = getattr(chunk.choices[0].delta, "reasoning_content", None)
-                if _rc:
-                    think_seen_chars += len(_rc)
-                    think_seen_lines += _rc.count("\n")
-
-                if think_lines > 0:
-                    delta = chunk.choices[0].delta
-                    rc = getattr(delta, "reasoning_content", None)
-                    if rc:
-                        if think_cut:
-                            # Thinking the server produced after the limit,
-                            # before reasoning_end took effect: drop it.
-                            delta.reasoning_content = None
-                            if not delta.content:
-                                continue
-                        else:
-                            remaining = think_lines - think_newlines
-                            count = rc.count("\n")
-                            if count >= remaining:
-                                # Keep text up to and including the last allowed line break.
-                                pos = -1
-                                for _ in range(remaining):
-                                    pos = rc.index("\n", pos + 1)
-                                delta.reasoning_content = rc[: pos + 1]
-                                think_newlines = think_lines
-                                think_cut = True
-                                if chunk.id:
-                                    control_task = asyncio.create_task(
-                                        end_reasoning(chunk.id)
-                                    )
-                            else:
-                                think_newlines += count
 
                 if reasoning_visibility == "true":
                     if getattr(
@@ -412,10 +345,6 @@ async def callApi(
             return
 
         finally:
-            print(
-                f"THINKING: {think_seen_lines} lines / {think_seen_chars} chars "
-                f"(limit {think_lines or 'off'}, shown {reasoning_visibility == 'true'})"
-            )
             # Release the upstream connection, also when the client
             # disconnects mid-stream.
             try:
@@ -424,6 +353,141 @@ async def callApi(
                 pass
 
         yield "data: [DONE]\n\n"
+
+
+    def sse(obj) -> str:
+        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+    def text_chunk(text: str) -> str:
+        return sse({"choices": [{"index": 0, "delta": {"content": text}}]})
+
+    def nth_newline(text: str, n: int) -> int:
+        pos = -1
+        for _ in range(n):
+            pos = text.index("\n", pos + 1)
+        return pos
+
+    async def continue_after_cut(prefix: str):
+        # Ask the backend to carry on from the cut-off thinking: the text
+        # so far plus </think> goes in as the start of the assistant reply
+        # (llama-server continues a trailing assistant message).
+        req = dict(data)
+        req.pop("extra_body", None)
+        req["messages"] = list(data.get("messages", [])) + [
+            {"role": "assistant", "content": prefix}
+        ]
+        req["stream"] = True
+        req["top_p"] = 0.95
+        client = get_client(url, key)
+        stream = await client.chat.completions.create(**req, extra_body=extra_body())
+        try:
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                d = chunk.choices[0].delta
+                if d.content:
+                    yield text_chunk(d.content)
+        finally:
+            try:
+                await stream.close()
+            except Exception:
+                pass
+
+    async def think_capped(gen):
+        """Caps the <think> block at think_lines lines.
+
+        The model writes its thinking as normal text between <think> and
+        </think> (or JProxy adds those tags with reasoning_visibility=true).
+        Once the block reaches the limit, the rest is cut, </think> is added,
+        and the model is asked to continue from there with the reply."""
+        sent = ""            # all content text sent to the client so far
+        state = "before"     # before / inside / after the <think> block
+        think_start = 0      # index in `sent` where the thinking starts
+        hidden_lines = 0     # lines of hidden reasoning_content seen
+        cut = False
+
+        try:
+            async for event in gen:
+                if not event.startswith("data: {"):
+                    yield event
+                    continue
+                try:
+                    obj = json.loads(event[6:])
+                    delta = obj["choices"][0]["delta"]
+                except (ValueError, KeyError, IndexError, TypeError):
+                    yield event
+                    continue
+
+                # Thinking the client never sees (reasoning_content without
+                # reasoning_visibility): just stop passing it on after the cap.
+                rc = delta.get("reasoning_content")
+                if rc and reasoning_visibility != "true":
+                    if hidden_lines >= think_lines:
+                        delta["reasoning_content"] = None
+                        if not delta.get("content"):
+                            continue
+                        event = sse(obj)
+                    else:
+                        left = think_lines - hidden_lines
+                        if rc.count("\n") >= left:
+                            delta["reasoning_content"] = rc[: nth_newline(rc, left) + 1]
+                            event = sse(obj)
+                        hidden_lines += rc.count("\n")
+
+                c = delta.get("content")
+                if not c or state == "after":
+                    if c:
+                        sent += c
+                    yield event
+                    continue
+
+                full = sent + c
+                if state == "before":
+                    i = full.find("<think>")
+                    if i == -1:
+                        if len(full.strip()) > 40:
+                            state = "after"   # reply without a think block
+                        sent = full
+                        yield event
+                        continue
+                    state = "inside"
+                    think_start = i + len("<think>")
+
+                body = full[think_start:]
+                if "</think>" in body:
+                    state = "after"
+                    sent = full
+                    yield event
+                    continue
+
+                if body.count("\n") < think_lines:
+                    sent = full
+                    yield event
+                    continue
+
+                # Limit reached: send up to the last allowed line, close the
+                # block and let the model continue with the real reply.
+                cut_at = think_start + nth_newline(body, think_lines) + 1
+                allowed = full[len(sent):cut_at]
+                if allowed:
+                    yield text_chunk(allowed)
+                closing = "</think>\n\n"
+                yield text_chunk(closing)
+                sent = full[:cut_at] + closing
+                cut = True
+                break
+        finally:
+            await gen.aclose()
+
+        if cut:
+            print(f"THINK LIMIT: cut <think> at {think_lines} lines, continuing")
+            try:
+                async for event in continue_after_cut(sent):
+                    yield event
+            except Exception as e:
+                msg = str(getattr(e, "body", None) or e).replace('"', "'").replace("\n", " ")
+                yield text_chunk("⚠️ Proxy error: " + msg)
+            yield "data: [DONE]\n\n"
 
     try:
         data = await request.json()
@@ -476,10 +540,9 @@ async def callApi(
         raise e
     else:
         return StreamingResponse(
-            completion_generator(
-                first_chunk,
-                completion
-            ),
+            think_capped(completion_generator(first_chunk, completion))
+            if think_lines > 0
+            else completion_generator(first_chunk, completion),
             media_type="text/event-stream",
             headers=headers
         )
