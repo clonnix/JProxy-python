@@ -65,6 +65,14 @@ control_state = {"paused": False, "stopped": 0}
 active_streams: set = set()  # one asyncio.Event per reply in progress
 
 
+# JanitorAI, Render and Cloudflare can drop a connection that stays silent.
+# After FIRST_WAIT seconds without a token the reply is opened anyway, and a
+# comment line (ignored by the client) is sent every KEEPALIVE seconds. Sending
+# also reveals that the client has left, so the model can be stopped.
+FIRST_WAIT = 8.0
+KEEPALIVE = 5.0
+
+
 class StoppedByControl(Exception):
     pass
 
@@ -325,6 +333,13 @@ async def callApi(
             except StopAsyncIteration:
                 return None, completion
 
+            except asyncio.CancelledError:
+                # Stopped or client gone before the first token: close the
+                # upstream connection so llama-server stops working on it.
+                if completion is not None:
+                    await completion.close()
+                raise
+
             except OpenAIError as e:
                 last_err = e
 
@@ -399,9 +414,20 @@ async def callApi(
                     raise StoppedByControl()
                 nxt = asyncio.ensure_future(it.__anext__())
                 stop_wait = asyncio.ensure_future(stop_event.wait())
-                done, _ = await asyncio.wait(
-                    {nxt, stop_wait}, return_when=asyncio.FIRST_COMPLETED
-                )
+                try:
+                    while True:
+                        done, _ = await asyncio.wait(
+                            {nxt, stop_wait},
+                            timeout=KEEPALIVE,
+                            return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if done:
+                            break
+                        yield None  # still busy: send a keep-alive
+                except BaseException:
+                    nxt.cancel()
+                    stop_wait.cancel()
+                    raise
                 if nxt in done:
                     stop_wait.cancel()
                     try:
@@ -415,6 +441,10 @@ async def callApi(
 
         try:
             async for chunk in chain():
+                if chunk is None:
+                    yield ": keep-alive\n\n"
+                    continue
+
                 if not chunk.choices:
                     continue
 
@@ -511,6 +541,48 @@ async def callApi(
 
         yield "data: [DONE]\n\n"
 
+    async def pending_generator(call):
+        # The model is still reading the prompt: keep the connection alive
+        # until the first token, then continue with the normal stream.
+        stop_wait = asyncio.ensure_future(stop_event.wait())
+        handed_over = False
+        message = None
+        try:
+            while not call.done() and not stop_event.is_set():
+                yield ": keep-alive\n\n"
+                await asyncio.wait(
+                    {call, stop_wait},
+                    timeout=KEEPALIVE,
+                    return_when=asyncio.FIRST_COMPLETED
+                )
+
+            if not call.done():
+                message = "\n\n⏹️ Stopped from your other device."
+            else:
+                try:
+                    first_chunk, completion = call.result()
+                except HTTPException as e:
+                    message = f"⚠️ Proxy error: {e.detail}"
+                except Exception as e:
+                    message = f"⚠️ Proxy error: {e}"
+
+            if message is not None:
+                payload = {"choices": [{"delta": {"content": message}}]}
+                yield "data: " + json.dumps(payload) + "\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+            handed_over = True
+            async for part in completion_generator(first_chunk, completion):
+                yield part
+        finally:
+            stop_wait.cancel()
+            if not handed_over:
+                if not call.done():
+                    print("Client left or stopped before the first token: cancelling the model")
+                    call.cancel()
+                active_streams.discard(stop_event)
+
     try:
         data = await request.json()
     except ValueError:
@@ -561,7 +633,18 @@ async def callApi(
         # so this wait can be stopped from the control page too.
         call = asyncio.ensure_future(openai_stream_caller(data, url, key))
         stop_wait = asyncio.ensure_future(stop_event.wait())
-        await asyncio.wait({call, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(
+            {call, stop_wait},
+            timeout=FIRST_WAIT,
+            return_when=asyncio.FIRST_COMPLETED
+        )
+        if not call.done() and not stop_event.is_set():
+            stop_wait.cancel()
+            return StreamingResponse(
+                pending_generator(call),
+                media_type="text/event-stream",
+                headers=headers
+            )
         if not call.done():
             call.cancel()
             raise HTTPException(status_code=499, detail="Stopped from your other device.")
